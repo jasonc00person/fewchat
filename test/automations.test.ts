@@ -10,7 +10,7 @@ import { syncComments } from "../src/comment_sync";
 import { editorGraph } from "../src/graph";
 import * as db from "../src/db";
 import { ORIGIN, runDueFlows } from "../src/flows";
-import { graphStats, loadGraph, sanitize, validate, type Graph } from "../src/graph";
+import { graphStats, loadGraph, sanitize, timeMatches, validate, type Graph, type Rule } from "../src/graph";
 import worker from "../src/index";
 import { hmacHex } from "../src/meta";
 import type { Env } from "../src/setter";
@@ -335,6 +335,97 @@ describe("the canvas: draft, publish, branching runs", () => {
     await post(env, dm("a", "guide pls", "111"));
     await post(env, dm("b", "guide pls", "222"));
     expect(sent().map(textOf)).toEqual([`here: ${LINK}`, "follow first!"]);
+  });
+
+  it("a date condition takes Yes from the moment it names, in the rule's time zone", async () => {
+    const env = await connected();
+    const id = await newAutomation(env);
+    const g: Graph = {
+      trigger: { source: "dm", keyword: "xmas", media_id: null, public_reply: null },
+      more: [],
+      nodes: [
+        { id: "trigger", kind: "trigger", x: 0, y: 0, data: {} },
+        { id: "c", kind: "condition", x: 380, y: 0, data: { match: "all", rules: [{ field: "date", op: "is", value: "2026-12-24T09:00", tz: "Europe/London" }] } },
+        { id: "yes", kind: "message", x: 760, y: 0, data: { bubbles: [{ text: "the code is ELF", buttons: [] }], quick_replies: [] } },
+        { id: "no", kind: "message", x: 760, y: 200, data: { bubbles: [{ text: "not yet!", buttons: [] }], quick_replies: [] } },
+      ],
+      edges: [
+        { from: "trigger", port: "next", to: "c" },
+        { from: "c", port: "yes", to: "yes" },
+        { from: "c", port: "no", to: "no" },
+      ],
+    };
+    expect((await api(env, `/admin/flows/${id}/publish`, { graph: g })).status).toBe(200);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (const [now, mid, from] of [["2026-12-24T08:59:00Z", "a", "111"], ["2026-12-24T09:00:00Z", "b", "222"]]) {
+        vi.setSystemTime((at = Date.parse(now))); // 08:59 then 09:00 in London (GMT); the DM arrives "now" too
+        await post(env, dm(mid, "xmas", from));
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(sent().map(textOf)).toEqual(["not yet!", "the code is ELF"]);
+  });
+
+  it("date, time of day and weekday rules read the clock in their own time zone", () => {
+    const rule = (field: Rule["field"], value: string, tz = "Europe/London"): Rule => ({ field, op: "is", value, tz });
+    const at = (iso: string) => Date.parse(iso);
+    // Date: on or after the moment, in local time, either side of the clocks changing.
+    expect(timeMatches(rule("date", "2026-12-07T18:00"), at("2026-12-07T17:59:00Z"))).toBe(false);
+    expect(timeMatches(rule("date", "2026-12-07T18:00"), at("2026-12-07T18:00:00Z"))).toBe(true);
+    expect(timeMatches(rule("date", "2026-07-01T12:00"), at("2026-07-01T11:00:00Z"))).toBe(true); // BST
+    expect(timeMatches(rule("date", "2026-07-01T12:00", "America/New_York"), at("2026-07-01T11:00:00Z"))).toBe(false);
+    expect(timeMatches(rule("date", ""), at("2026-07-01T11:00:00Z"))).toBe(false);
+    // Time of day: start included, end not; an end before the start runs past midnight; the same time is all day.
+    expect(timeMatches(rule("hours", "09:00-17:00"), at("2026-12-07T09:00:00Z"))).toBe(true);
+    expect(timeMatches(rule("hours", "09:00-17:00"), at("2026-12-07T17:00:00Z"))).toBe(false);
+    expect(timeMatches(rule("hours", "09:00-17:00"), at("2026-07-07T08:30:00Z"))).toBe(true); // 09:30 BST
+    expect(timeMatches(rule("hours", "22:00-06:00"), at("2026-12-07T23:30:00Z"))).toBe(true);
+    expect(timeMatches(rule("hours", "22:00-06:00"), at("2026-12-07T05:59:00Z"))).toBe(true);
+    expect(timeMatches(rule("hours", "22:00-06:00"), at("2026-12-07T12:00:00Z"))).toBe(false);
+    expect(timeMatches(rule("hours", "00:00-00:00"), at("2026-12-07T12:00:00Z"))).toBe(true);
+    expect(timeMatches(rule("hours", "9-5"), at("2026-12-07T12:00:00Z"))).toBe(false);
+    // Weekday: Monday 23:30 in London is already Tuesday in Tokyo.
+    expect(timeMatches(rule("weekday", "mon,fri"), at("2026-12-07T23:30:00Z"))).toBe(true);
+    expect(timeMatches(rule("weekday", "mon,fri", "Asia/Tokyo"), at("2026-12-07T23:30:00Z"))).toBe(false);
+    expect(timeMatches(rule("weekday", "tue", "Asia/Tokyo"), at("2026-12-07T23:30:00Z"))).toBe(true);
+  });
+
+  it("time rules are cleaned on save and can't be published half set up", () => {
+    const fb = { source: "dm" as const, keyword: "", media_id: null, public_reply: null };
+    const cond = (rules: unknown[]) =>
+      sanitize(
+        {
+          trigger: { source: "dm", keyword: "hi" },
+          nodes: [
+            { id: "trigger", kind: "trigger" },
+            { id: "c", kind: "condition", data: { match: "all", rules } },
+          ],
+          edges: [{ from: "trigger", port: "next", to: "c" }],
+        },
+        fb,
+      );
+    const g = cond([
+      { field: "weekday", op: "is", value: "Fri, mon, someday", tz: "Not/AZone" },
+      { field: "hours", op: "not", value: " 09:00 - 17:30 ", tz: "Europe/London" },
+      { field: "tag", op: "is", value: "vip", tz: "Europe/London" },
+    ]);
+    expect(g.nodes.find((n) => n.id === "c")!.data.rules).toEqual([
+      { field: "weekday", op: "is", value: "mon,fri", tz: "UTC" },
+      { field: "hours", op: "not", value: "09:00-17:30", tz: "Europe/London" },
+      { field: "tag", op: "is", value: "vip" },
+    ]);
+    expect(validate(g)).not.toContain("Condition: pick at least one day.");
+    expect(
+      validate(
+        cond([
+          { field: "date", op: "is", value: "" },
+          { field: "hours", op: "is", value: "09:00-" },
+          { field: "weekday", op: "is", value: "" },
+        ]),
+      ),
+    ).toEqual(expect.arrayContaining(["Condition: pick the date and time.", "Condition: set both times for the time of day.", "Condition: pick at least one day."]));
   });
 
   it("a comment flow runs actions, sends the first text as the private reply, then waits for a tap", async () => {
