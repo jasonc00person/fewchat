@@ -18,6 +18,7 @@
 //   node scripts/fc.mjs broadcasts                each broadcast: status, sent, how many it could reach right now
 //
 // Options for copy / set: --post next|any|<media id>  --keyword "A,B"  --name "..."  --replies "one|two|three"  --publish
+//                         --caption "#tag" (with --post next: wait for the next post whose caption contains it; none clears it)
 //                         --graph <file.json> (the whole graph, as fc show <id> --json prints it)
 // Options for broadcast: --from <automation ids, comma> | any  --not-from <ids>  --tag "..."  --skip "member,..."  --per-min 8  --cap 200
 //                        --at 2026-11-27T15:00:00Z  --go | --pause
@@ -51,12 +52,14 @@ async function boot(id) {
   return m ? JSON.parse(m[1]) : die(`automation ${id}: no editor data on the page`);
 }
 const num = (s) => (/^\d+$/.test(s ?? "") ? Number(s) : die("Give an automation id (fc list shows them)"));
-const postOf = (m) => (m === "next" ? "next post" : m ? `post ${m}` : "any post");
+const postOf = (m, caption) => (m === "next" ? `next post${caption ? ` with "${caption}"` : ""}` : m ? `post ${m}` : "any post");
 
 function patch(g) {
   if (flags.graph) g = JSON.parse(readFileSync(String(flags.graph), "utf8"));
   const t = g.trigger;
   if (flags.post) t.media_id = flags.post === "any" ? null : String(flags.post);
+  if (flags.caption !== undefined) t.caption = flags.caption === true || flags.caption === "none" ? undefined : String(flags.caption);
+  if (t.media_id !== "next") t.caption = typeof flags.caption === "string" && flags.caption !== "none" ? die("--caption only works with --post next") : undefined;
   if (flags.keyword) t.keyword = String(flags.keyword);
   if (flags.replies) t.public_reply = String(flags.replies).split("|").map((s) => s.trim()).filter(Boolean).join("\n");
   return g;
@@ -66,17 +69,17 @@ async function save(id, g) {
   if (!flags.publish) return void (await call(`/admin/flows/${id}/draft`, { graph: g }), console.log(`#${id} saved as a draft (fc publish ${id} to go live)`));
   const r = await fetch(`${BASE}/admin/flows/${id}/publish`, { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ graph: g }) });
   const res = await r.json().catch(() => ({}));
-  res.ok ? console.log(`#${id} is live: ${g.trigger.source} "${g.trigger.keyword}" on ${postOf(g.trigger.media_id)}`) : die(`#${id} not published:\n  ${(res.problems ?? [r.status]).join("\n  ")}`);
+  res.ok ? console.log(`#${id} is live: ${g.trigger.source} "${g.trigger.keyword}" on ${postOf(g.trigger.media_id, g.trigger.caption)}`) : die(`#${id} not published:\n  ${(res.problems ?? [r.status]).join("\n  ")}`);
 }
 
 switch (cmd) {
   case "list": {
-    const rows = sql(`SELECT t.id, t.name, t.keyword, t.source, t.media_id, t.enabled, t.published_at, t.deleted_at, t.more, (SELECT COUNT(*) FROM flow_starts s WHERE s.trigger_id = t.id) runs
+    const rows = sql(`SELECT t.id, t.name, t.keyword, t.source, t.media_id, t.caption, t.enabled, t.published_at, t.deleted_at, t.more, (SELECT COUNT(*) FROM flow_starts s WHERE s.trigger_id = t.id) runs
       FROM triggers t WHERE t.id > 0 ${flags.all ? "" : "AND t.deleted_at IS NULL"} ORDER BY t.id`);
     for (const t of rows) {
       const st = t.deleted_at ? "TRASH" : t.enabled ? "LIVE " : t.published_at ? "OFF  " : "DRAFT";
       const more = (t.more ? JSON.parse(t.more) : []).map((x) => ` +${x.source} ${x.keyword}`).join("");
-      console.log(`#${String(t.id).padEnd(4)} ${st} ${String(t.runs).padStart(5)} runs  ${t.source.padEnd(7)} ${String(t.keyword || "-").padEnd(12)} ${postOf(t.media_id).padEnd(23)} ${t.name ?? ""}${more}`);
+      console.log(`#${String(t.id).padEnd(4)} ${st} ${String(t.runs).padStart(5)} runs  ${t.source.padEnd(7)} ${String(t.keyword || "-").padEnd(12)} ${postOf(t.media_id, t.media_id === "next" ? t.caption : null).padEnd(23)} ${t.name ?? ""}${more}`);
     }
     break;
   }
@@ -85,7 +88,7 @@ switch (cmd) {
     if (flags.json) { console.log(JSON.stringify(b.graph, null, 2)); break; }
     const t = b.graph.trigger;
     console.log(`#${b.id} ${b.name}  [${b.status.toUpperCase()}${b.hasDraft ? ", unpublished draft" : ""}]`);
-    console.log(`When: ${t.source} "${t.keyword}" on ${postOf(t.media_id)}${t.public_reply ? `\nPublic replies: ${t.public_reply.split("\n").join(" | ")}` : ""}`);
+    console.log(`When: ${t.source} "${t.keyword}" on ${postOf(t.media_id, t.caption)}${t.public_reply ? `\nPublic replies: ${t.public_reply.split("\n").join(" | ")}` : ""}`);
     for (const x of b.graph.more ?? []) console.log(`  or: ${x.source} "${x.keyword}"${x.source === "story" && x.media_id ? ` on story ${x.media_id}` : ""}${x.auto ? " (added automatically)" : ""}  [${x.id}]`);
     for (const n of b.graph.nodes.filter((n) => n.kind !== "trigger")) {
       const s = b.stats?.[n.id];

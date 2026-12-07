@@ -27,6 +27,8 @@ Say your automation is "when someone comments `GUIDE` on this reel, DM them the 
 
 Each person gets an automation once. If they comment the same keyword again, nothing is sent twice.
 
+**Getting ready for a post that isn't up yet.** Instagram doesn't show apps your scheduled posts and reels, only the ones already live, so you can't pick a scheduled reel as "the post". Pick **Next Post or Reel** instead: the automation waits and takes the first post you publish after you switch it on. If something else might go up first, fill in **Caption contains** with a word or hashtag that only that post will have (say `#aquasplash`): the automation lets every other post go by and takes the first one whose caption has it. Any case works; a hashtag only matches that exact tag, so `#aquasplash` doesn't match `#aquasplash2`. One automation can wait without a caption and one for each caption. A new post goes to one of them only: the one whose caption word it has, and otherwise the one without a caption.
+
 **When a post goes viral.** Instagram only lets an account start so many new conversations an hour (roughly 300). Past that, it refuses the DM to anyone who has never messaged you. FewChat doesn't give up on them: it replies under their comment telling them to DM you the keyword (a conversation *they* start isn't limited), sends the automation the moment they do, and quietly retries the rest once Instagram eases off. People who did get the DM get your normal public reply.
 
 ## What happens when someone DMs you
