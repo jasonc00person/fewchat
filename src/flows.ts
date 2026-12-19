@@ -10,7 +10,7 @@ import { markOutgoing } from "./autonomy";
 import { isJust, matches, type Trigger } from "./comments";
 import * as db from "./db";
 import { DB_BLIP, logError } from "./health";
-import { findByName, loadGraph, moreOf, publish, triggersOf, type ActionItem, type Bubble, type Graph, type MessageData, type Node, type QuickReply, type Rule, type Variant } from "./graph";
+import { findByName, loadGraph, moreOf, publish, timeMatches, triggersOf, type ActionItem, type Bubble, type Graph, type MessageData, type Node, type QuickReply, type Rule, type Variant } from "./graph";
 import { fillLink } from "./manychat";
 import { fetchProfile, graph, messagingOf, metaHeld, metaHeldUntil, midKey, RATE_LIMITED, senderAction, subscribe, type MetaEvent, type Routed } from "./meta";
 import { pace, type Env } from "./setter";
@@ -331,6 +331,11 @@ async function check(run: Run, r: Rule): Promise<boolean> {
       break;
     case "paused":
       yes = (await db.getLead(d, run.lead))?.status === "paused";
+      break;
+    case "date":
+    case "hours":
+    case "weekday":
+      yes = timeMatches(r, run.now);
       break;
   }
   return r.op === "not" ? !yes : yes;

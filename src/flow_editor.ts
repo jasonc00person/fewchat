@@ -155,6 +155,8 @@ dialog.fe-dlg::backdrop{background:rgba(0,0,0,.45)}
 .fe-pn .x:hover{color:var(--red);background:none}
 .fe-pn .lnk{margin:0 0 10px;padding:6px 12px;background:var(--btn2);color:var(--ink);font-size:13px}
 .fe-pn .hint{color:var(--mut);font-size:12px;line-height:16px;margin:-4px 0 10px}
+.fe-pn .days{display:flex;gap:4px;margin:0 0 10px}.fe-pn .days label{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:12px;color:var(--mut);margin:0;cursor:pointer}
+.fe-pn .days input{margin:0;width:auto}
 .fe-pn .story-prev{display:block;width:90px;aspect-ratio:9/16;object-fit:cover;border-radius:8px;margin:0 0 10px}
 .fe-pn .cnt{float:right;font-weight:400}.fe-pn .cnt.bad{color:var(--red)}
 .fe-pn .foot{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line)}.fe-pn .foot button{margin:0}
@@ -212,7 +214,7 @@ var ICONS = {
 var KINDS = {
   message: { t: "Send Message", d: "Text, buttons and quick replies", ic: "ig" },
   delay: { t: "Smart Delay", d: "Wait, then continue", ic: "clock" },
-  condition: { t: "Condition", d: "Split by tag, stage, keyword, follow", ic: "split" },
+  condition: { t: "Condition", d: "Split by tag, stage, keyword, follow, date or time", ic: "split" },
   action: { t: "Actions", d: "Tag, stage, pause, hand off to the AI", ic: "bolt" },
   randomizer: { t: "Randomizer", d: "A/B split", ic: "shuffle" }
 };
@@ -224,7 +226,26 @@ var SRC = {
   welcome: "New conversation (their first message ever)",
   none: "Only from a button, Conversation Starter or another automation"
 };
-var FIELDS = { tag: "Tag", stage: "Stage", keyword: "Their last message contains", follows: "Follows you", paused: "AI is paused for them" };
+var FIELDS = { tag: "Tag", stage: "Stage", keyword: "Their last message contains", follows: "Follows you", paused: "AI is paused for them", date: "Date and time", hours: "Time of day", weekday: "Day of the week" };
+// Date / time rules: what "is" and "is not" read as, what a new one starts at, and the days in order.
+var TIME_OPS = { date: { is: "is after", not: "is before" }, hours: { is: "is between", not: "is not between" }, weekday: { is: "is", not: "is not" } };
+var TIME_START = { date: "", hours: "09:00-17:00", weekday: "mon,tue,wed,thu,fri" };
+var DAYS = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
+function myZone() { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch (e) { return "UTC"; } }
+function zones(cur) {
+  var all = [];
+  try { all = Intl.supportedValuesOf("timeZone"); } catch (e) {}
+  if (all.indexOf("UTC") < 0) all.unshift("UTC");
+  if (cur && all.indexOf(cur) < 0) all.unshift(cur);
+  var o = {};
+  all.forEach(function (z) { o[z] = z.replace(/_/g, " "); });
+  return o;
+}
+function when(v) {
+  var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})$/.exec(v || "");
+  if (!m) return "…";
+  return Number(m[3]) + " " + ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(m[2]) - 1] + " " + m[1] + ", " + m[4];
+}
 var ACTS = { add_tag: "Add tag", remove_tag: "Remove tag", set_stage: "Set stage", pause_ai: "Pause the AI", resume_ai: "Resume the AI", handoff: "Hand off to the AI setter (ends the flow)", start_automation: "Start another automation" };
 
 // ---------- tiny DOM helper ----------
@@ -601,6 +622,15 @@ function ruleText(r) {
     case "keyword": return "Last message " + (not ? "doesn't contain " : "contains ") + (r.value || "…");
     case "follows": return not ? "Doesn't follow you" : "Follows you";
     case "paused": return not ? "AI is on for them" : "AI is paused for them";
+    case "date": return (not ? "Before " : "After ") + when(r.value);
+    case "hours": {
+      var t = (r.value || "").split("-");
+      return (not ? "Not between " : "Between ") + (t[0] || "…") + " and " + (t[1] || "…");
+    }
+    case "weekday": {
+      var ds = (r.value || "").split(",").filter(function (d) { return DAYS[d]; }).map(function (d) { return DAYS[d]; });
+      return (not ? "Not on " : "On ") + (ds.join(", ") || "…");
+    }
   }
   return "";
 }
@@ -1073,14 +1103,53 @@ function delayForm(n) {
 function conditionForm(n) {
   var d = n.data, out = [lbl("Go to Yes when"), pick(d.match, { all: "All of these are true", any: "Any of these is true" }, function (v) { d.match = v; }), tagList()];
   d.rules.forEach(function (r, i) {
-    var row = [pick(r.field, FIELDS, function (v) { r.field = v; r.value = ""; }), pick(r.op, { is: "is / yes", not: "is not / no" }, function (v) { r.op = v; })];
+    var timed = !!TIME_OPS[r.field];
+    var row = [
+      pick(r.field, FIELDS, function (v) {
+        r.field = v;
+        r.value = TIME_START[v] !== undefined ? TIME_START[v] : "";
+        if (TIME_OPS[v]) r.tz = r.tz || myZone(); else delete r.tz;
+      }),
+      pick(r.op, timed ? TIME_OPS[r.field] : { is: "is / yes", not: "is not / no" }, function (v) { r.op = v; })
+    ];
     var val = r.field === "stage" ? pick(r.value || "", Object.assign({ "": "Pick a stage" }, stageOpts()), function (v) { r.value = v; })
       : r.field === "tag" ? inp(r.value, function (v) { r.value = v; }, { list: "fe-tags", placeholder: "tag" })
-      : r.field === "keyword" ? inp(r.value, function (v) { r.value = v; }, { placeholder: "price, cost" }) : null;
-    out.push(h("div", { class: "grp" }, [h("div", { class: "rw" }, row.concat([xBtn(function () { d.rules.splice(i, 1); })])), val, r.field === "follows" ? h("p", { class: "hint", text: "Asks Instagram live. Only known after they've DM'd or tapped something, so a comment run counts as no." }) : null]));
+      : r.field === "keyword" ? inp(r.value, function (v) { r.value = v; }, { placeholder: "price, cost" })
+      : r.field === "date" ? inp(r.value, function (v) { r.value = v; }, { type: "datetime-local" })
+      : r.field === "hours" ? hoursInput(r)
+      : r.field === "weekday" ? daysInput(r) : null;
+    var note = r.field === "follows" ? "Asks Instagram live. Only known after they've DM'd or tapped something, so a comment run counts as no."
+      : timed ? "Checked when the flow reaches this step (after any Smart Delay before it)." + (r.field === "hours" ? " An end before the start runs past midnight." : "") : null;
+    out.push(h("div", { class: "grp" }, [
+      h("div", { class: "rw" }, row.concat([xBtn(function () { d.rules.splice(i, 1); })])),
+      val,
+      timed ? h("div", { class: "rw" }, [lbl("Time zone"), pick(r.tz || "UTC", zones(r.tz), function (v) { r.tz = v; })]) : null,
+      note ? h("p", { class: "hint", text: note }) : null
+    ]));
   });
   out.push(more("+ Add condition", function () { d.rules.push({ field: "tag", op: "is", value: "" }); }, d.rules.length >= 10));
   return out;
+}
+function hoursInput(r) {
+  var t = (r.value || "").split("-");
+  function set() { r.value = (t[0] || "") + "-" + (t[1] || ""); }
+  return h("div", { class: "rw" }, [
+    inp(t[0], function (v) { t[0] = v; set(); }, { type: "time", "aria-label": "From" }),
+    inp(t[1], function (v) { t[1] = v; set(); }, { type: "time", "aria-label": "To" })
+  ]);
+}
+function daysInput(r) {
+  var on = (r.value || "").split(",");
+  return h("div", { class: "days" }, Object.keys(DAYS).map(function (d) {
+    var box = h("input", { type: "checkbox", checked: on.indexOf(d) >= 0, disabled: RO });
+    box.addEventListener("change", function () {
+      on = on.filter(function (x) { return x !== d && DAYS[x]; });
+      if (box.checked) on.push(d);
+      r.value = Object.keys(DAYS).filter(function (x) { return on.indexOf(x) >= 0; }).join(",");
+      changed(true);
+    });
+    return h("label", null, [box, DAYS[d]]);
+  }));
 }
 function actionForm(n) {
   var d = n.data, out = [tagList()];

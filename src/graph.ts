@@ -28,9 +28,10 @@ export interface MessageData {
   quick_replies: QuickReply[]; // under the last bubble
 }
 export interface Rule {
-  field: "tag" | "stage" | "keyword" | "follows" | "paused";
+  field: "tag" | "stage" | "keyword" | "follows" | "paused" | "date" | "hours" | "weekday";
   op: "is" | "not";
   value: string;
+  tz?: string; // date / hours / weekday: the IANA time zone the value is in (the editor's browser zone)
 }
 export interface ActionItem {
   type: "add_tag" | "remove_tag" | "set_stage" | "pause_ai" | "resume_ai" | "handoff" | "start_automation";
@@ -84,7 +85,69 @@ export const EXTRA_SOURCES: Source[] = ["dm", "story", "mention"];
 export const MAX_TRIGGERS = 10;
 export const STAGES = ["opener", "lead", "qualify", "pitch", "link_sent", "joined", "closed"];
 const ACTIONS: ActionItem["type"][] = ["add_tag", "remove_tag", "set_stage", "pause_ai", "resume_ai", "handoff", "start_automation"];
-const FIELDS: Rule["field"][] = ["tag", "stage", "keyword", "follows", "paused"];
+const FIELDS: Rule["field"][] = ["tag", "stage", "keyword", "follows", "paused", "date", "hours", "weekday"];
+export const TIME_FIELDS = new Set<Rule["field"]>(["date", "hours", "weekday"]);
+export const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+const HOURS = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/;
+
+const validZone = (tz: unknown): tz is string => {
+  if (typeof tz !== "string" || !tz || tz.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+function cleanRule(r: any): Rule {
+  const field: Rule["field"] = FIELDS.includes(r?.field) ? r.field : "tag";
+  const rule: Rule = { field, op: r?.op === "not" ? "not" : "is", value: str(r?.value, 200) };
+  if (!TIME_FIELDS.has(field)) return rule;
+  rule.tz = validZone(r?.tz) ? r.tz : "UTC";
+  if (field === "hours") rule.value = rule.value.replace(/\s+/g, "");
+  if (field === "weekday") {
+    const days = new Set(rule.value.toLowerCase().split(/[\s,]+/));
+    rule.value = WEEKDAYS.filter((d) => days.has(d)).join(",");
+  }
+  return rule;
+}
+
+// The wall clock in a time zone: "2026-12-07T18:05", minutes past midnight, and "mon".."sun".
+export function localClock(now: number, tz: string): { stamp: string; minutes: number; weekday: string } {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hourCycle: "h23" })
+      .formatToParts(now)
+      .map((p) => [p.type, p.value]),
+  );
+  return {
+    stamp: `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`,
+    minutes: Number(parts.hour) * 60 + Number(parts.minute),
+    weekday: String(parts.weekday).slice(0, 3).toLowerCase(),
+  };
+}
+
+// A date / hours / weekday rule against the clock, before its "is not" flip. Not set up yet = never true.
+// date: on or after that moment. hours: from the start up to (not including) the end; an end before the start runs
+// past midnight (22:00-06:00); the same start and end means all day. weekday: today is one of them.
+export function timeMatches(r: Rule, now: number): boolean {
+  const clock = localClock(now, validZone(r.tz) ? r.tz : "UTC");
+  switch (r.field) {
+    case "date":
+      return DATE.test(r.value) && clock.stamp >= r.value;
+    case "hours": {
+      if (!HOURS.test(r.value)) return false;
+      const [from, to] = r.value.split("-").map((t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3)));
+      if (from === to) return true;
+      return from < to ? clock.minutes >= from && clock.minutes < to : clock.minutes >= from || clock.minutes < to;
+    }
+    case "weekday":
+      return r.value.split(",").includes(clock.weekday);
+    default:
+      return false;
+  }
+}
 
 const str = (v: unknown, max: number) => (typeof v === "string" ? v : v == null ? "" : String(v)).slice(0, max);
 const num = (v: unknown, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
@@ -121,7 +184,7 @@ function cleanData(kind: Kind, d: any): any {
         match: d.match === "any" ? "any" : "all",
         rules: arr(d.rules)
           .slice(0, 10)
-          .map((r: any) => ({ field: FIELDS.includes(r?.field) ? r.field : "tag", op: r?.op === "not" ? "not" : "is", value: str(r?.value, 200) })),
+          .map(cleanRule),
       };
     case "action":
       return {
@@ -252,6 +315,12 @@ export function validate(g: Graph): string[] {
     if (node.kind === "randomizer" && (node.data.variants as Variant[]).reduce((s, v) => s + v.weight, 0) <= 0) out.push("Randomizer: the split needs a weight above 0.");
     if (node.kind === "action" && (node.data.actions as ActionItem[]).some((a) => a.type === "start_automation" && !Number(a.value)))
       out.push("Actions: pick the automation to start.");
+    if (node.kind === "condition")
+      for (const r of node.data.rules as Rule[]) {
+        if (r.field === "date" && !DATE.test(r.value)) out.push("Condition: pick the date and time.");
+        if (r.field === "hours" && !HOURS.test(r.value)) out.push("Condition: set both times for the time of day.");
+        if (r.field === "weekday" && !r.value) out.push("Condition: pick at least one day.");
+      }
   }
   return [...new Set(out)];
 }
