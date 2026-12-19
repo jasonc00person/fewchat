@@ -15,7 +15,7 @@ It's open source and runs on your own Cloudflare account through Instagram's off
 
 ## What it does
 
-- **Comment-to-DM.** Someone comments your keyword on a post or reel and gets your DM, plus an optional public reply under their comment. Works on one post, every post, or the next one you publish.
+- **Comment-to-DM.** Someone comments your keyword on a post or reel and gets your DM, plus an optional public reply under their comment. Works on one post, every post, or the next one you publish (or the next one whose caption has a word or #hashtag you pick, so an automation can be ready for a reel you've scheduled in the Instagram app).
 - **Story and DM automations.** Trigger on a reply to your story, a story mention, a keyword in a DM, or someone's first message.
 - **A visual flow builder.** Messages with buttons and quick replies, delays, conditions, A/B splits and tags, drawn as cards on a canvas. Drafts save themselves; Publish makes them live.
 - **Inbox.** Every conversation live in one place, with photos, voice notes and reactions. Reply by hand any time.

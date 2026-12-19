@@ -536,7 +536,9 @@ function chips(kw) {
 function trigText(t) {
   var any = t.keyword.split(",").some(function (k) { return k.trim() === "*"; }) || !t.keyword.trim();
   switch (t.source) {
-    case "comment": return [(t.media_id === "next" ? "User comments on next Post or Reel" : t.media_id ? "User comments on a specific Post or Reel" : "User comments on any Post or Reel") + (any ? "" : " and comment contains "), any ? null : chips(t.keyword)];
+    case "comment":
+      if (t.media_id === "next" && t.caption) return ["User comments on next Post or Reel with ", h("span", { class: "chip", text: t.caption }), " in its caption" + (any ? "" : " and comment contains "), any ? null : chips(t.keyword)];
+      return [(t.media_id === "next" ? "User comments on next Post or Reel" : t.media_id ? "User comments on a specific Post or Reel" : "User comments on any Post or Reel") + (any ? "" : " and comment contains "), any ? null : chips(t.keyword)];
     case "dm": return ["User sends a message" + (any ? "" : " that contains "), any ? null : chips(t.keyword)];
     case "story": return [(t.media_id ? "User replies to a specific Story" : "User replies to your Story") + (any ? "" : " with "), any ? null : chips(t.keyword)];
     default: return [SRC[t.source]];
@@ -1011,8 +1013,11 @@ function triggerForm() {
     var media = { "": "Any Post or Reel", next: "Next Post or Reel" };
     B.media.forEach(function (m) { media[m.id] = m.label; });
     if (t.media_id && !media[t.media_id]) media[t.media_id] = "Post " + t.media_id;
-    out.push(lbl("Which post"), pick(t.media_id || "", media, function (v) { t.media_id = v || null; }));
-    if (t.media_id === "next") out.push(h("p", { class: "hint", text: "Waits for the first post or reel you publish after this goes live, then stays on that one. Only one automation can wait for the next post at a time." }));
+    out.push(lbl("Which post"), pick(t.media_id || "", media, function (v) { t.media_id = v || null; if (v !== "next") delete t.caption; }));
+    if (t.media_id === "next") {
+      out.push(lbl("Caption contains (optional)"), inp(t.caption || "", function (v) { if (v.trim()) t.caption = v; else delete t.caption; }, { maxlength: 100, placeholder: "#aquasplash" }));
+      out.push(h("p", { class: "hint", text: "Waits for the first post or reel you publish after this goes live, then stays on that one. With a caption, it waits for the first one whose caption contains it (any case; a #hashtag only matches that exact tag) and lets other posts go by. One automation can wait without a caption, and one for each caption." }));
+    }
     out.push(lbl("Public reply under the comment (optional, one per line, picked at random)"), inp(t.public_reply || "", function (v) { t.public_reply = v || null; }, { rows: 3, placeholder: "sent 📩\ncheck your DMs" }));
     out.push(h("p", { class: "hint", text: "Instagram allows one private reply per comment: the first text of the first message goes out, and the rest of the flow waits until they tap a button or reply." }));
   }

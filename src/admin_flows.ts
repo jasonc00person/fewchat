@@ -11,7 +11,7 @@ import { NEXT_POST, type Trigger } from "./comments";
 import * as db from "./db";
 import { EDITOR_CSS, EDITOR_JS } from "./flow_editor";
 import { saveIceBreakers, saveMenu, testCode } from "./flows";
-import { dmKeywordOwner, dmWords, editorGraph, graphStats, loadGraph, publish, sanitize, STAGES, triggerCfg, triggersOf, validate, type Graph, type Node } from "./graph";
+import { captionKey, dmKeywordOwner, dmWords, editorGraph, graphStats, loadGraph, publish, sanitize, STAGES, triggerCfg, triggersOf, validate, type Graph, type Node } from "./graph";
 import { fetchAccount, recentMedia, recentStories, type Media, type Story } from "./meta";
 import type { Env } from "./setter";
 import { icon } from "./theme";
@@ -130,12 +130,14 @@ const chips = (kw: string) =>
     .map((k) => `<span class="chip">${esc(k === "*" ? "anything" : k)}</span>`)
     .join(" ");
 
-export function triggerLine(t: Pick<Trigger, "source" | "keyword" | "media_id">, label: Map<string, string>): string {
+export function triggerLine(t: Pick<Trigger, "source" | "keyword" | "media_id"> & { caption?: string | null }, label: Map<string, string>): string {
   const anyText = t.keyword.split(",").some((k) => k.trim() === "*") || !t.keyword.trim();
   switch (t.source) {
     case "comment": {
       const where =
-        t.media_id === NEXT_POST ? "next Post or Reel" : t.media_id ? `specific Post or Reel <small>(${esc(label.get(t.media_id) ?? t.media_id)})</small>` : "any Post or Reel";
+        t.media_id === NEXT_POST
+          ? `next Post or Reel${t.caption ? ` with <span class="chip">${esc(t.caption)}</span> in its caption` : ""}`
+          : t.media_id ? `specific Post or Reel <small>(${esc(label.get(t.media_id) ?? t.media_id)})</small>` : "any Post or Reel";
       return `User comments on ${where}${anyText ? "" : ` and comment contains ${chips(t.keyword)}`}`;
     }
     case "dm":
@@ -360,9 +362,18 @@ export const TEMPLATES: Record<string, { name: string; emoji: string; desc: stri
 const dmClash = (o: { t: Trigger; word: string }) =>
   `When...: "${nameOf(o.t)}" already answers the DM keyword ${o.word.toUpperCase()}. A DM keyword can start only one automation, so take it off that one first.`;
 
-// The live automation already waiting for the next post, if any other than `id`.
-const waitingForNextPost = (env: Env, id: number) =>
-  env.DB.prepare(`SELECT * FROM triggers WHERE id != ?1 AND source = 'comment' AND media_id = ?2 AND enabled = 1 AND deleted_at IS NULL LIMIT 1`).bind(id, NEXT_POST).first<Trigger>();
+// The live automation other than `id` already waiting for the next post with the same caption phrase (or none), if
+// any. One waits without a phrase, and one per phrase (src/comments.ts lockNextPost decides who gets a post).
+async function waitingForNextPost(env: Env, id: number, caption: string | null | undefined): Promise<Trigger | null> {
+  const { results } = await env.DB.prepare(`SELECT * FROM triggers WHERE id != ?1 AND source = 'comment' AND media_id = ?2 AND enabled = 1 AND deleted_at IS NULL ORDER BY id`)
+    .bind(id, NEXT_POST)
+    .all<Trigger>();
+  return results.find((t) => captionKey(t.caption) === captionKey(caption)) ?? null;
+}
+const nextPostClash = (rival: Trigger) =>
+  rival.caption
+    ? `When...: "${nameOf(rival)}" is already waiting for the next post with "${rival.caption}" in its caption. Only one automation can wait for each caption.`
+    : `When...: "${nameOf(rival)}" is already waiting for the next post. Only one automation can wait for it without a caption: give one of them a caption to look for.`;
 
 async function create(env: Env, template: string, folder: string | null, now: number): Promise<number> {
   const tpl = TEMPLATES[template] ?? TEMPLATES.blank;
@@ -772,8 +783,8 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
     case "publish": {
       const g = input?.graph ? sanitize(input.graph, triggerCfg(t)) : await editorGraph(env.DB, t);
       const problems = validate(g);
-      const rival = g.trigger.source === "comment" && g.trigger.media_id === NEXT_POST ? await waitingForNextPost(env, id) : null;
-      if (rival) problems.push(`When...: "${nameOf(rival)}" is already waiting for the next post. Only one automation can wait for it at a time.`);
+      const rival = g.trigger.source === "comment" && g.trigger.media_id === NEXT_POST ? await waitingForNextPost(env, id, g.trigger.caption) : null;
+      if (rival) problems.push(nextPostClash(rival));
       const owner = await dmKeywordOwner(env.DB, id, dmWords([g.trigger, ...g.more]));
       if (owner) problems.push(dmClash(owner));
       if (problems.length) return json({ ok: false, problems }, 400);
@@ -809,11 +820,12 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
     }
     case "toggle": {
       // A draft that was never published has nothing to turn on: Publish does that.
-      // A Next Post or Reel trigger switched back on waits for the next post from now, and never while another one waits.
+      // A Next Post or Reel trigger switched back on waits for the next post from now, and never while another one
+      // waits for the same caption (or none).
       // Nor while another live automation already answers one of its DM keywords.
       const owner = t.enabled ? null : await dmKeywordOwner(env.DB, id, dmWords(triggersOf(t)));
       if (owner && wantsJson) return json({ ok: false, problems: [dmClash(owner)] }, 400);
-      const blocked = (!t.enabled && t.media_id === NEXT_POST && (await waitingForNextPost(env, id))) || owner;
+      const blocked = (!t.enabled && t.media_id === NEXT_POST && (await waitingForNextPost(env, id, t.caption))) || owner;
       if (statusOf(t) !== "draft" && !blocked) {
         await env.DB.prepare(
           `UPDATE triggers SET enabled = 1 - enabled, published_at = CASE WHEN enabled = 0 AND media_id = ?3 THEN ?2 ELSE COALESCE(published_at, created_at) END, updated_at = ?2 WHERE id = ?1`,
@@ -827,10 +839,10 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
     case "duplicate": {
       const g = await editorGraph(env.DB, t);
       const copy = await env.DB.prepare(
-        `INSERT INTO triggers (source, keyword, name, dm, media_id, public_reply, enabled, folder, draft, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?9) RETURNING id`,
+        `INSERT INTO triggers (source, keyword, name, dm, media_id, public_reply, caption, enabled, folder, draft, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?10, 0, ?7, ?8, ?9, ?9) RETURNING id`,
       )
-        .bind(t.source, t.keyword, `${nameOf(t)} (copy)`, t.dm, t.media_id, t.public_reply, t.folder, JSON.stringify(g), now)
+        .bind(t.source, t.keyword, `${nameOf(t)} (copy)`, t.dm, t.media_id, t.public_reply, t.folder, JSON.stringify(g), now, t.caption)
         .first<{ id: number }>();
       await env.DB.prepare(`INSERT INTO flow_nodes (trigger_id, id, kind, data, x, y) VALUES (?1, 'trigger', 'trigger', '{}', 0, 0)`).bind(copy!.id).run();
       return back();

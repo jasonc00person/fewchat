@@ -4,7 +4,7 @@
 import { isTest } from "./db";
 import { alert, DB_BLIP, logError } from "./health";
 import { recordBot, startCommentFlow } from "./flows";
-import { dmKeywordOwner, dmWords, MAX_TRIGGERS, moreOf, type ExtraTrigger } from "./graph";
+import { captionKey, captionMatches, dmKeywordOwner, dmWords, MAX_TRIGGERS, moreOf, type ExtraTrigger } from "./graph";
 import { metaHeld, recentMedia, replyToComment, type MetaComment } from "./meta";
 import { pace, type Env } from "./setter";
 
@@ -24,38 +24,75 @@ export interface Trigger {
   quick_replies: string | null;
   draft: string | null; // the editor's unpublished graph (JSON)
   more: string | null; // the When... card's other triggers (JSON ExtraTrigger[], src/graph.ts); NULL = just this one
+  caption: string | null; // Next Post or Reel only: wait for a post whose caption contains this (captionMatches)
   folder: string | null;
   updated_at: number | null;
   published_at: number | null;
   deleted_at: number | null; // in Trash
 }
 
-// "Next Post or Reel": a comment trigger published with this as its post waits for the first post or
-// reel that goes up after that, locks onto it, and from then on works like any post trigger. One waits at a time.
+// "Next Post or Reel": a comment trigger published with this as its post waits for the first post or reel that goes
+// up after that, locks onto it, and from then on works like any post trigger. With a caption phrase (`caption`) it
+// waits for the first new post whose caption contains the phrase and lets the others go by. One automation can wait
+// without a phrase, and one for each phrase.
 export const NEXT_POST = "next";
 
-// Locks the waiting trigger onto the first post published since it was armed (Publish, or switching it back on). Runs
+// The cron looks at new posts every minute, so a comment on a post it has had the time to see needs no Instagram call.
+const SEEN_MS = 2 * 60_000;
+
+// Locks the waiting triggers onto the posts published since each was armed (Publish, or switching it back on). Runs
 // from the cron every minute and before matching each comment, so a comment that beats the cron to a brand-new post
-// still gets its DM. A comment on a post we've seen comments on from before arming skips the Instagram call.
+// still gets its DM. A comment on a post from before arming, one the cron has already looked at, or one an automation
+// is already on skips the Instagram call.
+//
+// A post goes to one automation at most, oldest post first. A waiting trigger whose caption phrase the post contains
+// gets it (the earliest armed, if several phrases match); the one without a phrase gets it only when no phrase did. A
+// post another automation is already on (picked by hand, or locked earlier) is left alone, so two automations never
+// end up on the same post by waiting for it.
 export async function lockNextPost(db: D1Database, token: string | null, now: number, mediaId?: string | null): Promise<void> {
-  const armed = await db
-    .prepare(`SELECT id, published_at FROM triggers WHERE source = 'comment' AND media_id = ?1 AND enabled = 1 AND deleted_at IS NULL ORDER BY published_at LIMIT 1`)
+  const { results: waiting } = await db
+    .prepare(`SELECT id, published_at, caption FROM triggers WHERE source = 'comment' AND media_id = ?1 AND enabled = 1 AND deleted_at IS NULL ORDER BY published_at, id`)
     .bind(NEXT_POST)
-    .first<{ id: number; published_at: number }>();
-  if (!armed || !token) return;
-  if (mediaId && (await db.prepare(`SELECT 1 FROM comments WHERE media_id = ?1 AND created_at < ?2 LIMIT 1`).bind(mediaId, armed.published_at).first())) return;
-  const first = (await recentMedia(token, 10))
-    .filter((m) => m.media_product_type !== "AD" && Date.parse(m.timestamp ?? "") >= armed.published_at)
-    .sort((a, b) => Date.parse(a.timestamp!) - Date.parse(b.timestamp!))[0];
-  if (!first) return;
-  await db
-    .prepare(
-      `UPDATE triggers SET media_id = ?2, updated_at = ?3,
-         draft = CASE WHEN json_extract(draft, '$.trigger.media_id') = ?4 THEN json_set(draft, '$.trigger.media_id', ?2) ELSE draft END
-       WHERE id = ?1 AND media_id = ?4`,
-    )
-    .bind(armed.id, first.id, now, NEXT_POST)
-    .run();
+    .all<{ id: number; published_at: number; caption: string | null }>();
+  if (!waiting.length || !token) return;
+  const since = waiting[0].published_at;
+  if (
+    mediaId &&
+    (await db
+      .prepare(`SELECT 1 FROM comments WHERE media_id = ?1 AND created_at < ?2 UNION ALL SELECT 1 FROM triggers WHERE media_id = ?1 AND deleted_at IS NULL LIMIT 1`)
+      .bind(mediaId, Math.max(since, now - SEEN_MS))
+      .first())
+  )
+    return;
+  const fresh = (await recentMedia(token, 10))
+    .filter((m) => m.media_product_type !== "AD" && Date.parse(m.timestamp ?? "") >= since)
+    .sort((a, b) => Date.parse(a.timestamp!) - Date.parse(b.timestamp!));
+  if (!fresh.length) return;
+  const { results: on } = await db
+    .prepare(`SELECT DISTINCT media_id FROM triggers WHERE deleted_at IS NULL AND media_id IN (SELECT value FROM json_each(?1))`)
+    .bind(JSON.stringify(fresh.map((m) => m.id)))
+    .all<{ media_id: string }>();
+  const taken = new Set(on.map((r) => r.media_id));
+  const left = [...waiting];
+  const locks: D1PreparedStatement[] = [];
+  for (const m of fresh) {
+    if (taken.has(m.id)) continue;
+    const open = left.filter((w) => w.published_at <= Date.parse(m.timestamp!) && captionMatches(w.caption, m.caption));
+    const w = open.find((x) => captionKey(x.caption)) ?? open[0];
+    if (!w) continue;
+    left.splice(left.indexOf(w), 1);
+    taken.add(m.id);
+    locks.push(
+      db
+        .prepare(
+          `UPDATE triggers SET media_id = ?2, updated_at = ?3,
+             draft = CASE WHEN json_extract(draft, '$.trigger.media_id') = ?4 THEN json_set(draft, '$.trigger.media_id', ?2) ELSE draft END
+           WHERE id = ?1 AND media_id = ?4`,
+        )
+        .bind(w.id, m.id, now, NEXT_POST),
+    );
+  }
+  if (locks.length) await db.batch(locks);
 }
 
 const words = (s: string) => ` ${s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;

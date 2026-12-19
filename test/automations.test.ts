@@ -10,7 +10,7 @@ import { syncComments } from "../src/comment_sync";
 import { editorGraph } from "../src/graph";
 import * as db from "../src/db";
 import { ORIGIN, runDueFlows } from "../src/flows";
-import { graphStats, loadGraph, sanitize, validate, type Graph } from "../src/graph";
+import { captionKey, captionMatches, graphStats, loadGraph, sanitize, validate, type Graph } from "../src/graph";
 import worker from "../src/index";
 import { hmacHex } from "../src/meta";
 import type { Env } from "../src/setter";
@@ -72,7 +72,7 @@ const get = (env: Env, path: string, pw = "pw") => worker.fetch(new Request(`htt
 
 let calls: { url: string; method: string; body: any }[] = [];
 let followers = new Set<string>();
-let posts: { id: string; timestamp: string; media_product_type?: string }[] = []; // /me/media, newest first
+let posts: { id: string; timestamp: string; media_product_type?: string; caption?: string }[] = []; // /me/media, newest first
 let nextMid = 0;
 beforeEach(() => {
   calls = [];
@@ -577,6 +577,134 @@ describe("Next Post or Reel", () => {
     const kept = (source: string, media_id: string) =>
       sanitize({ trigger: { source, keyword: "x", media_id }, nodes: [], edges: [] }, { source: "dm", keyword: "", media_id: null, public_reply: null }).trigger.media_id;
     expect([kept("comment", NEXT_POST), kept("story", "s1"), kept("story", NEXT_POST), kept("dm", "s1")]).toEqual([NEXT_POST, "s1", null, null]);
+  });
+});
+
+describe("Next Post or Reel with a caption", () => {
+  const ig = (min: number) => new Date(Date.now() + min * 60_000).toISOString().replace(/\.\d+Z$/, "+0000");
+  const draftOf = async (env: Env, id: number) => JSON.parse((await getT(env, id))!.draft!) as Graph;
+  async function waiting(env: Env, caption?: string) {
+    const id = await newAutomation(env, "comment");
+    const g = await draftOf(env, id);
+    g.trigger.media_id = NEXT_POST;
+    if (caption !== undefined) g.trigger.caption = caption;
+    return { id, res: await api(env, `/admin/flows/${id}/publish`, { graph: g }), g };
+  }
+  async function armed(env: Env, caption?: string): Promise<number> {
+    const { id, res } = await waiting(env, caption);
+    expect(res.status).toBe(200);
+    return id;
+  }
+  const mediaOf = async (env: Env, id: number) => (await getT(env, id))!.media_id;
+
+  it("matches the phrase as whole words in any case, and a #hashtag only as that tag", () => {
+    const yes = (phrase: string, caption?: string) => captionMatches(phrase, caption);
+    expect(yes("#aquasplash", "New drop! #AquaSplash 💦")).toBe(true);
+    expect(yes("#aquasplash", "#summer#aquasplash")).toBe(true);
+    expect(yes("#aquasplash", "#aquasplash2 is next week")).toBe(false);
+    expect(yes("#aquasplash", "the aquasplash print")).toBe(false); // a tag was asked for
+    expect(yes("aquasplash", "out now #AquaSplash")).toBe(true); // a plain word matches it tagged or not
+    expect(yes("aqua splash", "Aqua, splash!")).toBe(true);
+    expect(yes("aqua", "aquasplash")).toBe(false);
+    expect(yes("#aquasplash", undefined)).toBe(false); // no caption at all
+    expect(yes("", "anything")).toBe(true); // no phrase: every post
+    expect([captionKey(" #AquaSplash "), captionKey("#aquasplash"), captionKey("aquasplash"), captionKey(" # ")]).toEqual(["#aquasplash", "#aquasplash", "aquasplash", ""]);
+  });
+
+  it("keeps the phrase only on a comment trigger waiting for the next post", () => {
+    const kept = (t: Record<string, unknown>) => sanitize({ trigger: { keyword: "x", ...t }, nodes: [], edges: [] }, { source: "dm", keyword: "", media_id: null, public_reply: null }).trigger.caption;
+    expect([
+      kept({ source: "comment", media_id: NEXT_POST, caption: "  #aquasplash " }),
+      kept({ source: "comment", media_id: "reel1", caption: "#aquasplash" }),
+      kept({ source: "comment", media_id: null, caption: "#aquasplash" }),
+      kept({ source: "dm", media_id: NEXT_POST, caption: "#aquasplash" }),
+      kept({ source: "comment", media_id: NEXT_POST, caption: " # " }),
+    ]).toEqual(["#aquasplash", undefined, undefined, undefined, undefined]);
+  });
+
+  it("lets posts without the phrase go by, then locks onto the first one with it", async () => {
+    const env = await connected();
+    const id = await armed(env, "#aquasplash");
+    expect((await getT(env, id))!.caption).toBe("#aquasplash");
+    expect(await (await get(env, "/admin/automations")).text()).toContain(`User comments on next Post or Reel with <span class="chip">#aquasplash</span> in its caption`);
+
+    posts = [{ id: "p1", timestamp: ig(1), caption: "Behind the scenes" }];
+    await lockNextPost(env.DB, "tok", Date.now());
+    expect(await mediaOf(env, id)).toBe(NEXT_POST);
+    await post(env, comment("LINK pls", "c1", LEAD, "p1"));
+    expect(sends()).toHaveLength(0); // not the post it waits for
+    expect(await mediaOf(env, id)).toBe(NEXT_POST); // and it didn't use up the wait
+
+    posts = [{ id: "p2", timestamp: ig(2), caption: "Out now 💦 #AquaSplash #prints" }, ...posts];
+    await post(env, comment("LINK pls", "c2", "lead2", "p2"));
+    expect(sends()).toHaveLength(1); // the first comment on it, before the cron, still gets the DM
+    expect(await mediaOf(env, id)).toBe("p2");
+  });
+
+  it("one automation waits without a caption, and one per caption", async () => {
+    const env = await connected();
+    await armed(env);
+    await armed(env, "#aquasplash");
+    const again = await waiting(env);
+    expect(again.res.status).toBe(400);
+    expect(JSON.stringify(await again.res.json())).toContain("give one of them a caption");
+    const same = await waiting(env, " #AquaSplash");
+    expect(same.res.status).toBe(400);
+    expect(JSON.stringify(await same.res.json())).toContain(`already waiting for the next post with \\"#aquasplash\\" in its caption`);
+    expect((await waiting(env, "#other")).res.status).toBe(200);
+  });
+
+  it("gives each new post to one waiting automation: a matching phrase first, the one without a phrase gets the rest", async () => {
+    const env = await connected();
+    const any = await armed(env);
+    const aqua = await armed(env, "#aquasplash");
+    const plain = await armed(env, "aquasplash"); // also matches #aquasplash, but armed later
+    const other = await armed(env, "#other");
+    posts = [
+      { id: "p3", timestamp: ig(3), caption: "the aquasplash print, up close" },
+      { id: "p2", timestamp: ig(2), caption: "a quiet one" },
+      { id: "p1", timestamp: ig(1), caption: "Out now #AquaSplash" },
+    ];
+    await lockNextPost(env.DB, "tok", Date.now());
+    expect([await mediaOf(env, any), await mediaOf(env, aqua), await mediaOf(env, plain), await mediaOf(env, other)]).toEqual(["p2", "p1", "p3", NEXT_POST]);
+  });
+
+  it("never locks onto a post another automation is already on, even on a later run", async () => {
+    const env = await connected();
+    const aqua = await armed(env, "#aquasplash");
+    const any = await armed(env);
+    posts = [{ id: "p1", timestamp: ig(1), caption: "#aquasplash" }];
+    await lockNextPost(env.DB, "tok", Date.now());
+    expect([await mediaOf(env, aqua), await mediaOf(env, any)]).toEqual(["p1", NEXT_POST]);
+    await lockNextPost(env.DB, "tok", Date.now()); // the cron again: p1 is taken, so the catch-all keeps waiting
+    expect(await mediaOf(env, any)).toBe(NEXT_POST);
+
+    // A comment on a post an automation is on needs no Instagram call to find that out.
+    const before = calls.filter((c) => c.url.includes("/me/media")).length;
+    await post(env, comment("LINK pls", "c1", LEAD, "p1"));
+    expect(calls.filter((c) => c.url.includes("/me/media")).length).toBe(before);
+    expect(sends()).toHaveLength(1);
+  });
+
+  it("switching one back on is refused while another waits for the same caption", async () => {
+    const env = await connected();
+    const a = await armed(env, "#aquasplash");
+    await api(env, `/admin/flows/${a}/toggle`); // off
+    await armed(env, "#AQUASPLASH");
+    await api(env, `/admin/flows/${a}/toggle`);
+    expect((await getT(env, a))!.enabled).toBe(0);
+  });
+
+  it("a duplicate keeps the caption, and picking a specific post drops it", async () => {
+    const env = await connected();
+    const { id, g } = await waiting(env, "#aquasplash");
+    const res = await worker.fetch(form(`/admin/automations/${id}/duplicate`), env, ctx);
+    expect(res.status).toBeLessThan(400);
+    const copy = (await env.DB.prepare(`SELECT * FROM triggers WHERE id > ?1 ORDER BY id LIMIT 1`).bind(id).first<Trigger>())!;
+    expect([copy.media_id, copy.caption, (await editorGraph(env.DB, copy)).trigger.caption]).toEqual([NEXT_POST, "#aquasplash", "#aquasplash"]);
+    g.trigger.media_id = "reel1";
+    expect((await api(env, `/admin/flows/${id}/publish`, { graph: g })).status).toBe(200);
+    expect([(await getT(env, id))!.caption, (await loadGraph(env.DB, (await getT(env, id))!)).trigger.caption]).toEqual([null, undefined]);
   });
 });
 

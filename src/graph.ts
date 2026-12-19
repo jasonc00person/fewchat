@@ -60,6 +60,7 @@ export interface TriggerCfg {
   keyword: string;
   media_id: string | null;
   public_reply: string | null;
+  caption?: string; // a comment trigger waiting for the next post ("next"): only a post whose caption contains this
 }
 // The When... card can hold more than one trigger: `trigger` is the main one (stored in the triggers row's own
 // columns, and the comment trigger whenever there is one), `more` the others: DM keywords, story replies, mentions.
@@ -202,17 +203,39 @@ export function sanitize(input: unknown, fallback: TriggerCfg): Graph {
 function cleanTrigger(t: any, fallback: TriggerCfg): TriggerCfg {
   const source: Source = SOURCES.includes(t.source) ? t.source : fallback.source;
   const media = str(t.media_id, 64).trim() || null;
+  const caption = source === "comment" && media === "next" ? str(t.caption, 100).trim() : "";
   return {
     source,
     keyword: KEYWORDLESS.has(source) ? "*" : str(t.keyword ?? fallback.keyword, 500).trim(),
     // comment: the post (or "next"); story: one story, so only replies to that story run it ("next" is posts only)
     media_id: source === "comment" || (source === "story" && media !== "next") ? media : null,
     public_reply: source === "comment" ? str(t.public_reply, 2000).trim() || null : null,
+    ...(captionKey(caption) ? { caption } : {}),
   };
 }
 
+// Next Post or Reel's caption phrase (src/comments.ts lockNextPost) matches whole words, any case, punctuation aside. #hashtags and @mentions are words of their own:
+// "#aquasplash" matches "#AquaSplash!" and "#summer#aquasplash" but not "#aquasplash2" or a plain "aquasplash".
+// A phrase without a # or @ matches its words with or without one ("aqua splash" matches "#aqua splash").
+const tokens = (s: string, tags: boolean) =>
+  ` ${s
+    .toLowerCase()
+    .replace(/[#@]/g, (m) => (tags ? ` ${m}` : " "))
+    .replace(/[^\p{L}\p{N}#@_]+/gu, " ")
+    .split(" ")
+    .filter((w) => w && !/^[#@]+$/.test(w))
+    .join(" ")} `;
+const tagged = (phrase: string) => /[#@]/.test(phrase);
+export function captionMatches(phrase: string | null | undefined, caption: string | null | undefined): boolean {
+  if (!phrase?.trim()) return true;
+  const want = tokens(phrase, tagged(phrase));
+  return want.trim() !== "" && tokens(caption ?? "", tagged(phrase)).includes(want);
+}
+// Two phrases with the same key match the same captions, so two automations can't both wait for them.
+export const captionKey = (phrase: string | null | undefined): string => (phrase?.trim() ? tokens(phrase, tagged(phrase)).trim() : "");
+
 // The automation's triggers as the runtime matches them: the main one first, then the extras.
-export function triggersOf(t: Pick<Trigger, "source" | "keyword" | "media_id" | "public_reply" | "more">): ExtraTrigger[] {
+export function triggersOf(t: TriggerRow & Pick<Trigger, "more">): ExtraTrigger[] {
   return [{ ...triggerCfg(t), id: "main" }, ...moreOf(t)];
 }
 export function moreOf(t: Pick<Trigger, "more">): ExtraTrigger[] {
@@ -328,7 +351,14 @@ export async function legacyGraph(t: Trigger, steps: LegacyStep[], resolve: (nam
 
 // ---------- storage ----------
 
-export const triggerCfg = (t: Pick<Trigger, "source" | "keyword" | "media_id" | "public_reply">): TriggerCfg => ({ source: t.source, keyword: t.keyword, media_id: t.media_id, public_reply: t.public_reply });
+type TriggerRow = Pick<Trigger, "source" | "keyword" | "media_id" | "public_reply"> & { caption?: string | null };
+export const triggerCfg = (t: TriggerRow): TriggerCfg => ({
+  source: t.source,
+  keyword: t.keyword,
+  media_id: t.media_id,
+  public_reply: t.public_reply,
+  ...(t.media_id === "next" && captionKey(t.caption) ? { caption: t.caption! } : {}), // the column stays once locked, unused
+});
 
 export async function findByName(d: D1Database, name: string): Promise<number> {
   const row = await d
@@ -424,9 +454,9 @@ export async function publish(d: D1Database, id: number, g: Graph, now: number):
     ...insertStmts(d, id, g),
     d
       .prepare(
-        `UPDATE triggers SET source = ?2, keyword = ?3, media_id = ?4, public_reply = ?5, dm = ?6, more = ?8, draft = NULL, enabled = 1, published_at = ?7, updated_at = ?7 WHERE id = ?1`,
+        `UPDATE triggers SET source = ?2, keyword = ?3, media_id = ?4, public_reply = ?5, dm = ?6, more = ?8, caption = ?9, draft = NULL, enabled = 1, published_at = ?7, updated_at = ?7 WHERE id = ?1`,
       )
-      .bind(id, t.source, t.keyword, t.media_id, t.public_reply, firstText(g), now, g.more.length ? JSON.stringify(g.more) : null),
+      .bind(id, t.source, t.keyword, t.media_id, t.public_reply, firstText(g), now, g.more.length ? JSON.stringify(g.more) : null, (t.media_id === "next" && t.caption) || null),
     d
       // A message Meta's rate limit stopped waits as "rl:<bubble>:<node>" (src/flows.ts parkLimited): judged by its node.
       .prepare(
